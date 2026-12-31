@@ -1,0 +1,559 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="description" content="How a Python simulator uses multiple servers, zones, load balancers, retries, circuit breakers and autoscaling to cut outages.">
+<title>Outage Resilience Simulator</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,500..800&family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
+<style>
+/* Layout: one reading column like a runbook; each layer is a step with its text and code on the left and its measured result on the right. */
+:root {
+  --bg: #f2f4f3;
+  --surface: #fcfcfb;
+  --ink: #101518;
+  --ink-2: #4b5359;
+  --muted: #737c82;
+  --rule: #dde2e0;
+  --axis: #b9c0bd;
+  --series: #2a78d6;
+  --series-wash: rgba(42, 120, 214, 0.10);
+  --band: rgba(16, 21, 24, 0.055);
+  --code-bg: #e9edeb;
+  --code-comment: #6b7479;
+  --good: #0ca30c;
+  --warn: #fab219;
+  --crit: #d03b3b;
+  --ring: rgba(16, 21, 24, 0.10);
+  --display: "Archivo", "Helvetica Neue", Arial, sans-serif;
+  --body: "IBM Plex Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0e1113; --surface: #161a1d; --ink: #eef1f2; --ink-2: #b4bcc1; --muted: #8b949a;
+    --rule: #262c30; --axis: #3a4247; --series: #3987e5; --series-wash: rgba(57, 135, 229, 0.15);
+    --band: rgba(255, 255, 255, 0.06); --code-bg: #1c2125; --code-comment: #8b949a;
+    --ring: rgba(255, 255, 255, 0.10); color-scheme: dark;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0e1113; --surface: #161a1d; --ink: #eef1f2; --ink-2: #b4bcc1; --muted: #8b949a;
+  --rule: #262c30; --axis: #3a4247; --series: #3987e5; --series-wash: rgba(57, 135, 229, 0.15);
+  --band: rgba(255, 255, 255, 0.06); --code-bg: #1c2125; --code-comment: #8b949a;
+  --ring: rgba(255, 255, 255, 0.10); color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body {
+  background: var(--bg); color: var(--ink);
+  font: 400 16px/1.6 var(--body);
+  padding: 0 20px; padding-block: 48px 80px;
+}
+.wrap { max-width: 1080px; margin: 0 auto; display: grid; gap: 72px; }
+h1, h2, h3 { font-family: var(--display); font-stretch: 112%; text-wrap: balance; margin: 0; letter-spacing: -0.01em; }
+h1 { font-size: clamp(2rem, 5vw, 3.4rem); line-height: 1.05; font-weight: 750; }
+h2 { font-size: clamp(1.45rem, 3vw, 1.9rem); line-height: 1.15; font-weight: 700; }
+h3 { font-size: 1.25rem; line-height: 1.2; font-weight: 700; }
+p { margin: 0; max-width: 65ch; }
+a { color: var(--series); text-underline-offset: 3px; }
+a:focus-visible, [tabindex]:focus-visible { outline: 2px solid var(--series); outline-offset: 3px; border-radius: 4px; }
+code { font-family: var(--mono); font-size: 0.88em; background: var(--code-bg); padding: 1px 5px; border-radius: 4px; }
+.eyebrow { font: 500 0.78rem/1 var(--mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); }
+.lead { font-size: 1.12rem; color: var(--ink-2); }
+section { display: grid; gap: 20px; }
+.section-head { display: grid; gap: 10px; }
+
+/* Hero */
+.hero { display: grid; gap: 22px; }
+.hero-figs { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 14px 28px; margin-top: 8px; }
+.fig { display: grid; gap: 4px; }
+.fig-val { font: 700 clamp(2.6rem, 7vw, 4.2rem)/1 var(--display); font-stretch: 105%; letter-spacing: -0.02em; }
+.fig-lab { color: var(--ink-2); font-size: 0.92rem; }
+.fig-arrow { font: 500 2rem/1 var(--display); color: var(--muted); padding-bottom: 28px; }
+
+/* Stress test list */
+.stress { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 1px; background: var(--rule); border: 1px solid var(--rule); border-radius: 10px; overflow: hidden; }
+.stress div { background: var(--surface); padding: 16px 18px; display: grid; gap: 4px; align-content: start; }
+.stress dt { font-weight: 600; }
+.stress dd { margin: 0; color: var(--ink-2); font-size: 0.93rem; }
+.stress .when { font: 500 0.78rem/1.3 var(--mono); color: var(--muted); }
+
+/* Status pill (status-page vocabulary) */
+.pill { display: inline-flex; align-items: center; gap: 7px; font: 500 0.8rem/1 var(--body); color: var(--ink); background: var(--surface); border: 1px solid var(--rule); padding: 6px 10px; border-radius: 999px; white-space: nowrap; }
+.pill i { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
+.pill[data-s="good"] i { background: var(--good); }
+.pill[data-s="warn"] i { background: var(--warn); }
+.pill[data-s="crit"] i { background: var(--crit); }
+
+/* Bars */
+.panel { background: var(--surface); border: 1px solid var(--rule); border-radius: 12px; padding: 22px; display: grid; gap: 16px; min-width: 0; }
+.panel-title { font-weight: 600; }
+.panel-sub { color: var(--muted); font-size: 0.88rem; }
+.bars { display: grid; gap: 10px; }
+.bar-row { display: grid; grid-template-columns: minmax(0, 15rem) minmax(0, 1fr); align-items: center; gap: 4px 16px; border-radius: 6px; }
+.bar-name { font-size: 0.93rem; }
+.bar-track { position: relative; height: 26px; margin-right: 64px;
+  background-image: linear-gradient(to right, var(--rule) 1px, transparent 1px);
+  background-size: calc(100% / 3) 100%; border-right: 1px solid var(--rule); }
+.bar { position: absolute; left: 0; top: 4px; height: 18px; background: var(--series); border-radius: 0 4px 4px 0; min-width: 2px; }
+.bar-val { position: absolute; top: 3px; font: 500 0.82rem/20px var(--mono); color: var(--ink); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.bar-row:hover .bar, .bar-row:focus-visible .bar { filter: brightness(1.12); }
+.bar-axis { display: grid; grid-template-columns: minmax(0, 15rem) minmax(0, 1fr); gap: 16px; }
+.bar-ticks { position: relative; height: 16px; margin-right: 64px; font: 400 0.75rem/16px var(--mono); color: var(--muted); }
+.bar-ticks span { position: absolute; transform: translateX(-50%); }
+.bar-ticks span:first-child { transform: none; }
+
+/* Table */
+.table-wrap { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; font-size: 0.92rem; min-width: 640px; }
+th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--rule); vertical-align: middle; }
+th { font: 500 0.75rem/1.2 var(--mono); text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+tbody tr:last-child td { border-bottom: none; }
+
+/* Steps */
+.key { display: flex; flex-wrap: wrap; gap: 8px 22px; color: var(--ink-2); font-size: 0.88rem; }
+.key span { display: inline-flex; align-items: center; gap: 8px; }
+.key .k-line { width: 18px; height: 2px; background: var(--series); }
+.key .k-band { width: 18px; height: 12px; background: var(--band); border: 1px solid var(--rule); }
+.key .k-tick { width: 0; height: 0; border-left: 4px solid transparent; border-right: 4px solid transparent; border-top: 7px solid var(--muted); }
+.steps { display: grid; gap: 22px; }
+.step { background: var(--surface); border: 1px solid var(--rule); border-radius: 12px; padding: 24px; display: grid; gap: 18px; min-width: 0; }
+.step-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; }
+.step-no { font: 500 0.78rem/1 var(--mono); color: var(--muted); letter-spacing: 0.05em; text-transform: uppercase; }
+.step-head .pill { margin-left: auto; }
+.step-body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 28px; }
+.step-text { display: grid; gap: 14px; align-content: start; min-width: 0; }
+.step-text p { color: var(--ink-2); }
+.step-text p strong { color: var(--ink); font-weight: 600; }
+.step-fig { margin: 0; display: grid; gap: 14px; align-content: start; min-width: 0; }
+.chart { width: 100%; min-width: 0; position: relative; }
+.chart svg { display: block; overflow: visible; }
+.chart-label { font-size: 0.82rem; color: var(--muted); }
+.stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1px; background: var(--rule); border: 1px solid var(--rule); border-radius: 8px; overflow: hidden; }
+.stats div { background: var(--surface); padding: 10px 12px; display: grid; gap: 2px; }
+.stats b { font: 600 1.15rem/1.2 var(--body); }
+.stats span { font-size: 0.78rem; color: var(--muted); }
+.stats em { font-style: normal; font-size: 0.78rem; color: var(--ink-2); }
+pre { margin: 0; background: var(--code-bg); border-radius: 8px; padding: 14px 16px; overflow-x: auto; font: 400 0.8rem/1.55 var(--mono); color: var(--ink); }
+pre code { background: none; padding: 0; font-size: inherit; border-radius: 0; }
+pre .c { color: var(--code-comment); }
+.file { font: 500 0.75rem/1 var(--mono); color: var(--muted); margin-bottom: -8px; }
+
+/* Architecture */
+.arch { display: grid; gap: 0; justify-items: center; background: var(--surface); border: 1px solid var(--rule); border-radius: 12px; padding: 24px 18px; overflow-x: auto; }
+.node { border: 1px solid var(--axis); background: var(--bg); border-radius: 8px; padding: 10px 14px; text-align: center; display: grid; gap: 2px; }
+.node b { font-weight: 600; font-size: 0.95rem; }
+.node small { color: var(--muted); font-size: 0.8rem; }
+.vline { width: 1px; height: 22px; background: var(--axis); }
+.zones { display: grid; grid-template-columns: repeat(3, minmax(170px, 1fr)); gap: 12px; width: 100%; min-width: 540px; position: relative; padding-top: 22px; }
+.zones::before { content: ""; position: absolute; top: 0; left: 16.66%; right: 16.66%; height: 1px; background: var(--axis); }
+.zone { position: relative; border: 1px dashed var(--axis); border-radius: 10px; padding: 12px; display: grid; gap: 10px; justify-items: center; }
+.zone::before { content: ""; position: absolute; top: -22px; left: 50%; width: 1px; height: 22px; background: var(--axis); }
+.zone-name { font: 500 0.75rem/1 var(--mono); color: var(--muted); letter-spacing: 0.05em; justify-self: start; }
+.zone .node { width: 100%; }
+.srvs { display: flex; gap: 6px; flex-wrap: wrap; justify-content: center; }
+.srv { font: 500 0.72rem/1 var(--mono); border: 1px solid var(--axis); border-radius: 5px; padding: 6px 7px; background: var(--surface); }
+.srv.boot { border-style: dashed; color: var(--muted); }
+.auto { width: 100%; min-width: 540px; margin-top: 14px; border: 1px solid var(--series); border-radius: 8px; padding: 10px 14px; display: grid; gap: 2px; text-align: center; }
+.auto b { font-weight: 600; font-size: 0.95rem; }
+.auto small { color: var(--ink-2); font-size: 0.82rem; }
+
+.cols { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 22px; }
+.note { display: grid; gap: 8px; }
+.note h3 { font-size: 1.05rem; }
+.note p, .note li { color: var(--ink-2); font-size: 0.95rem; }
+.note ul { margin: 0; padding-left: 1.1rem; display: grid; gap: 6px; }
+
+/* Security */
+.stress.six { grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); }
+.sec-chips { display: flex; flex-wrap: wrap; gap: 5px; min-width: 14rem; }
+#security table { min-width: 820px; }
+.sec-chips .srv { display: inline-flex; align-items: center; gap: 4px; }
+.srv.broken { border-color: var(--crit); }
+.srv.held { border-color: var(--good); }
+.srv b { font-weight: 600; }
+.srv.broken b { color: var(--crit); }
+.srv.held b { color: var(--good); }
+td .pill { font-size: 0.78rem; }
+
+/* Tooltip */
+#tip { position: fixed; z-index: 10; pointer-events: none; background: var(--surface); color: var(--ink); border: 1px solid var(--rule); box-shadow: 0 6px 18px rgba(0,0,0,0.12); border-radius: 8px; padding: 9px 11px; font-size: 0.82rem; display: grid; gap: 4px; min-width: 150px; }
+#tip .t-title { color: var(--muted); font: 500 0.74rem/1.2 var(--mono); }
+#tip .t-row { display: flex; align-items: center; gap: 8px; }
+#tip .t-row i { width: 12px; height: 2px; background: var(--series); flex: none; }
+#tip .t-row b { font-weight: 600; font-variant-numeric: tabular-nums; }
+#tip .t-row span { color: var(--ink-2); }
+
+@media (max-width: 820px) {
+  .step-body { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 560px) {
+  body { padding: 0 16px; padding-block: 32px 64px; }
+  .wrap { gap: 56px; }
+  .bar-row, .bar-axis { grid-template-columns: minmax(0, 1fr); }
+  .bar-axis > :first-child { display: none; }
+  .step, .panel { padding: 16px; }
+  .step-head .pill { margin-left: 0; }
+  .stats b { font-size: 1rem; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .bar { transition: filter 0.15s; }
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header class="hero">
+  <span class="eyebrow">resilience/ · Python simulator</span>
+  <h1>How six layers took a service from 71.9% to 99.89% uptime</h1>
+  <p class="lead">The <code>resilience</code> package runs one deliberately brutal 20-minute stress test against six setups. Each setup adds one idea to the last: more servers, more zones, more load balancers, smarter retries, and finally a system that repairs itself. A last section shows how each server's admin login stands up to password guessing. Every number on this page comes from that code, averaged over 20 runs.</p>
+  <div class="hero-figs">
+    <div class="fig"><span class="fig-val">355 s</span><span class="fig-lab">of downtime with 1 big server</span></div>
+    <span class="fig-arrow" aria-hidden="true">→</span>
+    <div class="fig"><span class="fig-val">4 s</span><span class="fig-lab">with the full multi-zone stack</span></div>
+  </div>
+</header>
+
+<section aria-labelledby="h-test">
+  <div class="section-head">
+    <span class="eyebrow">The stress test</span>
+    <h2 id="h-test">Every setup lives through the same bad 20 minutes</h2>
+    <p>Traffic runs at 60 requests per second, 90,000 requests per run. A second counts as downtime when more than 10% of its requests fail. Total capacity starts at 180 requests per second in every setup, so the differences come from how that capacity is arranged, not how much of it there is.</p>
+  </div>
+  <dl class="stress">
+    <div><span class="when">all run long · 0.15% per server per second</span><dt>Server crashes</dt><dd>A process dies. Without automation, the on-call engineer restarts it 90 seconds later.</dd></div>
+    <div><span class="when">all run long · 0.06% per server per second</span><dt>Gray failures</dt><dd>A server stays up and passes health checks but fails 60% of real requests. A human takes 150 seconds to notice.</dd></div>
+    <div><span class="when">t = 403 s · lasts 150 s</span><dt>Zone outage</dt><dd>zone-a loses power. Every server and load balancer inside it goes dark.</dd></div>
+    <div><span class="when">t = 800 s · lasts 150 s</span><dt>Traffic spike</dt><dd>Demand triples to 180 requests per second, exactly the starting capacity.</dd></div>
+  </dl>
+</section>
+
+<section aria-labelledby="h-results">
+  <div class="section-head">
+    <span class="eyebrow">Results</span>
+    <h2 id="h-results">Failed requests fall at every layer</h2>
+  </div>
+  <div class="panel">
+    <div>
+      <div class="panel-title">Failed requests per run</div>
+      <div class="panel-sub">Out of 90,000 requests, averaged over 20 runs. Hover or focus a row for detail.</div>
+    </div>
+    <div class="bars" id="bars"></div>
+    <div class="bar-axis" aria-hidden="true"><span></span><div class="bar-ticks"><span style="left:0">0</span><span style="left:33.333%">10k</span><span style="left:66.667%">20k</span><span style="left:100%">30k</span></div></div>
+  </div>
+  <div class="panel">
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Setup</th><th>Status</th><th class="num">Requests served</th><th class="num">Downtime</th><th class="num">Failed requests</th><th>Biggest cause</th></tr></thead>
+        <tbody id="results-body"></tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<section aria-labelledby="h-steps">
+  <div class="section-head">
+    <span class="eyebrow">Layer by layer</span>
+    <h2 id="h-steps">What each layer fixes, and what it leaves broken</h2>
+    <p>Each chart shows one run of the stress test: the share of requests served in each 10-second window.</p>
+    <div class="key"><span><i class="k-line"></i>Requests served</span><span><i class="k-band"></i>Zone outage or traffic spike</span><span><i class="k-tick"></i>A server crashed or started gray-failing</span></div>
+  </div>
+
+  <div class="steps">
+
+  <article class="step" data-scn="single">
+    <div class="step-head"><span class="step-no">Step 1</span><h3>1 big server</h3><span class="pill"></span></div>
+    <div class="step-body">
+      <div class="step-text">
+        <p>One machine handles all 180 requests per second behind one load balancer. <strong>Every crash is a full outage</strong> until a human restarts the server, and the zone outage takes everything down too.</p>
+        <p>The biggest cause of failure is "no healthy server": the time spent waiting for the on-call engineer.</p>
+        <div class="file">chaos.py · Operator</div>
+<pre><code><span class="c"># The on-call engineer: gets paged, investigates, restarts the box.</span>
+if (server.state == CRASHED and waited >= self.crash_repair_time) or \
+        (server.error_rate and waited >= self.gray_repair_time):
+    server.repair()      <span class="c"># 90 s for a crash, 150 s for a gray failure</span></code></pre>
+      </div>
+      <figure class="step-fig"><div class="chart" data-series="timeline"></div><div class="stats"></div></figure>
+    </div>
+  </article>
+
+  <article class="step" data-scn="one_zone">
+    <div class="step-head"><span class="step-no">Step 2</span><h3>6 servers, 1 zone</h3><span class="pill"></span></div>
+    <div class="step-body">
+      <div class="step-text">
+        <p>The same capacity split into six servers of 30 requests per second. A crash now removes a sixth of the capacity instead of all of it, and <strong>failed requests drop by a third</strong>. Health checks pull a dead server out of rotation after two failed pings.</p>
+        <p>Downtime got worse, though, from 355 to 437 seconds. Six machines break six times as often, and nothing retries a failed request, so every crash leaks errors to users for the few seconds before health checks notice. The zone outage still takes everything, because all six servers sit in one building.</p>
+        <div class="file">health.py · HealthChecker.run</div>
+<pre><code>for server, healthy in self._healthy.items():
+    ok = server.ping()
+    if ok == healthy:
+        self._streak[server] = 0
+        continue
+    self._streak[server] += 1
+    <span class="c"># 2 failed pings in a row to remove, 2 good ones to re-add</span>
+    threshold = self.healthy_threshold if ok else self.unhealthy_threshold
+    if self._streak[server] >= threshold:
+        self._healthy[server] = ok</code></pre>
+      </div>
+      <figure class="step-fig"><div class="chart" data-series="timeline"></div><div class="stats"></div></figure>
+    </div>
+  </article>
+
+  <article class="step" data-scn="multi_zone">
+    <div class="step-head"><span class="step-no">Step 3</span><h3>6 servers across 3 zones</h3><span class="pill"></span></div>
+    <div class="step-body">
+      <div class="step-text">
+        <p>Two servers in each of three zones. When zone-a loses power, four servers in zone-b and zone-c keep running. <strong>Users still get nothing</strong>, because the only load balancer lives in zone-a.</p>
+        <p>Exactly 9,000 requests are lost to "load balancer down": 150 seconds at 60 requests per second. Spreading servers is not enough when the load balancer is itself a single point of failure.</p>
+        <div class="file">infrastructure.py · load_balancer.py</div>
+<pre><code>@property
+def available(self):                     <span class="c"># Server</span>
+    return self.state == RUNNING and self.zone.up
+
+@property
+def available(self):                     <span class="c"># LoadBalancer</span>
+    <span class="c"># A load balancer is a machine too: it goes down with its zone.</span>
+    return self.zone.up</code></pre>
+      </div>
+      <figure class="step-fig"><div class="chart" data-series="timeline"></div><div class="stats"></div></figure>
+    </div>
+  </article>
+
+  <article class="step" data-scn="multi_lb">
+    <div class="step-head"><span class="step-no">Step 4</span><h3>A load balancer in every zone</h3><span class="pill"></span></div>
+    <div class="step-body">
+      <div class="step-text">
+        <p>Each zone gets its own load balancer, and DNS hands clients the address of every healthy one. When zone-a fails, DNS drops its balancer within the 5-second TTL. <strong>Zone-outage losses fall from 9,000 requests to 40.</strong></p>
+        <p>Each balancer prefers servers in its own zone and spills over to other zones when local ones are full or down. What is left: errors from crashes before health checks catch them, and gray failures, which health checks never catch because the server still answers pings.</p>
+        <div class="file">load_balancer.py · DnsFrontend</div>
+<pre><code>def tick(self, now):
+    if now % self.ttl == 0:              <span class="c"># clients re-resolve every TTL</span>
+        healthy = [lb for lb in self.balancers if lb.available]
+        self.answer = healthy or list(self.balancers)
+
+def route(self, now):
+    self._rr = (self._rr + 1) % len(self.answer)
+    lb = self.answer[self._rr]
+    if not lb.available:                 <span class="c"># cached answer, dead balancer</span>
+        return "load balancer down"
+    return lb.route(now)</code></pre>
+      </div>
+      <figure class="step-fig"><div class="chart" data-series="timeline"></div><div class="stats"></div></figure>
+    </div>
+  </article>
+
+  <article class="step" data-scn="breakers">
+    <div class="step-head"><span class="step-no">Step 5</span><h3>Retries and circuit breakers</h3><span class="pill"></span></div>
+    <div class="step-body">
+      <div class="step-text">
+        <p>When a request fails, the load balancer retries it on up to two other servers. A circuit breaker watches each server's real requests: three failures in a row and the server gets no traffic for 10 seconds, then one trial request decides whether it comes back.</p>
+        <p><strong>Server errors drop from 4,945 to zero</strong> and downtime falls from 343 to 107 seconds. The remaining failures are all overload during the traffic spike: demand equals the starting capacity, so any broken or isolated server leaves too little room.</p>
+        <div class="file">load_balancer.py · LoadBalancer.route</div>
+<pre><code>for attempt in range(1 + self.retries):
+    candidates = self._candidates(now, tried)  <span class="c"># healthy, breaker closed</span>
+    if not candidates:
+        break
+    server = self._pick(candidates)
+    tried.add(server)
+    try:
+        server.handle(self.rng)
+    except Overloaded:
+        reason = "overloaded"            <span class="c"># shed load, server isn't broken</span>
+        continue
+    except ServerError:
+        reason = "server error"
+        if breaker:
+            breaker.record_failure(now)  <span class="c"># 3 in a row opens it</span>
+        continue
+    return None                          <span class="c"># served</span></code></pre>
+      </div>
+      <figure class="step-fig"><div class="chart" data-series="timeline"></div><div class="stats"></div></figure>
+    </div>
+  </article>
+
+  <article class="step" data-scn="autoscale">
+    <div class="step-head"><span class="step-no">Step 6</span><h3>A self-healing autoscaler</h3><span class="pill"></span></div>
+    <div class="step-body">
+      <div class="step-text">
+        <p>Every 5 seconds the autoscaler replaces crashed servers and servers the circuit breakers flagged, keeps at least two servers in every healthy zone, launches extra servers in the surviving zones during the outage, and adds servers ahead of the traffic spike. New servers take 8 seconds to boot and must pass health checks before they get traffic.</p>
+        <p><strong>Failed requests fall from 4,490 to 102, and downtime from 107 seconds to 4.</strong> The lower chart shows the server count following the load: it dips when zone-a goes dark, refills in the other zones, and climbs to 10 for the spike.</p>
+        <div class="file">autoscaler.py · Autoscaler.step</div>
+<pre><code><span class="c"># 1. Self-heal. A server in a failed zone isn't broken itself, so it stays.</span>
+for server in list(cluster.servers):
+    if server.state == CRASHED or (server in suspects and server.zone.up):
+        cluster.terminate(server)
+
+<span class="c"># 2. Every healthy zone keeps a minimum footprint.</span>
+for zone in healthy_zones:
+    for _ in range(self.min_per_zone - len(self._usable(zone))):
+        self._launch(zone, now)
+
+<span class="c"># 3. Scale out to meet demand, filling the emptiest zone first.</span>
+if usable &lt; want:
+    for _ in range(min(want - usable, self.max_launch)):
+        zone = min(healthy_zones, key=lambda z: len(self._usable(z)))
+        self._launch(zone, now)</code></pre>
+      </div>
+      <figure class="step-fig">
+        <div class="chart" data-series="timeline"></div>
+        <div class="chart-label">Servers serving traffic</div>
+        <div class="chart" data-series="servers_timeline" data-h="120"></div>
+        <div class="stats"></div>
+      </figure>
+    </div>
+  </article>
+
+  </div>
+</section>
+
+<section aria-labelledby="h-arch">
+  <div class="section-head">
+    <span class="eyebrow">The final setup</span>
+    <h2 id="h-arch">No single point of failure left in the request path</h2>
+    <p>Users reach any healthy load balancer through DNS, any balancer can reach any server, and the autoscaler keeps every zone stocked.</p>
+  </div>
+  <div class="arch" role="img" aria-label="Users connect through DNS to three load balancers, one in each of zone-a, zone-b and zone-c. Each zone holds two or more servers. An autoscaler spans all three zones.">
+    <div class="node"><b>Users</b><small>60 to 180 requests per second</small></div>
+    <div class="vline"></div>
+    <div class="node"><b>DNS</b><small>returns every healthy load balancer · 5 s TTL</small></div>
+    <div class="zones">
+      <div class="zone"><span class="zone-name">zone-a</span><div class="node"><b>Load balancer</b><small>health checks · breakers · 2 retries</small></div><div class="srvs"><span class="srv">srv</span><span class="srv">srv</span><span class="srv boot">boot</span></div></div>
+      <div class="zone"><span class="zone-name">zone-b</span><div class="node"><b>Load balancer</b><small>health checks · breakers · 2 retries</small></div><div class="srvs"><span class="srv">srv</span><span class="srv">srv</span></div></div>
+      <div class="zone"><span class="zone-name">zone-c</span><div class="node"><b>Load balancer</b><small>health checks · breakers · 2 retries</small></div><div class="srvs"><span class="srv">srv</span><span class="srv">srv</span></div></div>
+    </div>
+    <div class="auto"><b>Autoscaler</b><small>every 5 s: replace broken servers · 2+ per healthy zone · scale with traffic · new servers boot in 8 s</small></div>
+  </div>
+
+  <div class="panel">
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Failure</th><th>What catches it</th><th>How fast</th></tr></thead>
+        <tbody>
+          <tr><td>Server crash</td><td>Retry sends the request to another server; health checks remove the server; the autoscaler replaces it</td><td>Instant · 2–4 s · within 5 s, plus 8 s boot</td></tr>
+          <tr><td>Gray failure</td><td>Circuit breaker isolates the server; the autoscaler replaces it</td><td>After 3 failed requests · within 5 s</td></tr>
+          <tr><td>Zone outage</td><td>DNS stops sending users to that zone's load balancer; the other balancers use servers in the surviving zones; the autoscaler adds servers there</td><td>Within the 5 s TTL</td></tr>
+          <tr><td>Load balancer failure</td><td>DNS sends users to the other balancers</td><td>Within the 5 s TTL</td></tr>
+          <tr><td>Traffic spike</td><td>Servers reject excess requests instead of falling over; the autoscaler adds servers</td><td>Instant · within 5 s, plus 8 s boot</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</section>
+
+<section aria-labelledby="h-sec" id="security">
+  <div class="section-head">
+    <span class="eyebrow">Security</span>
+    <h2 id="h-sec">Passwords that hold against a brute-force attack</h2>
+    <p>Redundancy keeps the service running when machines fail. An attacker is a different kind of failure: someone who guesses a server's admin password can take that server over, and a password shared across servers hands over all of them at once. <code>security.py</code> protects every server's admin login with six layers.</p>
+  </div>
+  <dl class="stress six">
+    <div><span class="when">every server, every launch</span><dt>Unique random passwords</dt><dd>24 characters from a cryptographically secure generator, different on every server, including the ones the autoscaler launches.</dd></div>
+    <div><span class="when">checked on every change</span><dt>Password policy</dt><dd>Rejects passwords under 12 characters, common passwords, and passwords that contain the username.</dd></div>
+    <div><span class="when">PBKDF2-SHA256 · 600,000 rounds</span><dt>Salted, slow hashing</dt><dd>Servers store only a hash, never the password. Every guess costs an attacker real computing time.</dd></div>
+    <div><span class="when">hmac.compare_digest</span><dt>Constant-time checks</dt><dd>A wrong guess takes as long as a right one, and unknown usernames take as long as real ones, so timing leaks nothing.</dd></div>
+    <div><span class="when">5 wrong guesses · 5 minutes</span><dt>Lockout</dt><dd>After 5 wrong guesses the account locks, refusing even the correct password until the lock expires.</dd></div>
+    <div><span class="when">rotate on demand</span><dt>Vault and audit log</dt><dd>The only copy of each password lives in a vault that can replace it at any time. Every login attempt is logged.</dd></div>
+  </dl>
+  <div class="panel">
+    <div>
+      <div class="panel-title">One hour of password guessing against 6 servers</div>
+      <div class="panel-sub" id="sec-sub">The same attack against each setup.</div>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Setup</th><th>Servers</th><th>Result</th><th>Time to break in</th><th class="num">Guesses</th><th class="num">Lockouts</th></tr></thead>
+        <tbody id="sec-body"></tbody>
+      </table>
+    </div>
+  </div>
+  <div class="cols">
+    <div class="note">
+      <div class="file">security.py · ServerAuth.login (abridged)</div>
+<pre><code>if self.is_locked(username, now):
+    raise AccountLocked(username, self._locked_until[username])
+
+ok = verify_password(password, self._hashes.get(username, self._dummy_hash))
+ok = ok and username in self._hashes   <span class="c"># unknown users cost the same</span>
+if ok:
+    self._failures[username] = 0
+    return True
+
+self._failures[username] = self._failures.get(username, 0) + 1
+if self._failures[username] >= self.max_attempts:          <span class="c"># 5 guesses</span>
+    self._locked_until[username] = now + self.lockout_seconds  <span class="c"># 5 min</span>
+return False</code></pre>
+    </div>
+    <div class="note">
+      <h3>Why lockout alone failed</h3>
+      <p><code>admin123</code> is the 8th guess on the attacker's list. Lockout only slowed the attack to 5 guesses every 5 minutes, so the weak password still fell after one lock expired. With random 24-character passwords, the attacker gets 60 guesses per server per hour against more than 10<sup>45</sup> possibilities.</p>
+      <h3>For real servers</h3>
+      <ul>
+        <li>Prefer SSH keys plus multi-factor authentication over passwords.</li>
+        <li>Keep passwords in a secrets manager, never in code or git.</li>
+        <li>Check new passwords against breach lists with millions of entries, not a short list.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section aria-labelledby="h-run">
+  <div class="section-head">
+    <span class="eyebrow">Use it</span>
+    <h2 id="h-run">Run it yourself</h2>
+    <p>Standard-library Python 3.8+, nothing to install. The source code lives in the <code>resilience/</code> package of the project repository.</p>
+  </div>
+<pre><code>python -m resilience                  <span class="c"># comparison table, 5 runs</span>
+python -m resilience --seeds 20       <span class="c"># the numbers on this page</span>
+python -m resilience --json out.json  <span class="c"># full results and timelines</span>
+python -m resilience.security_demo   <span class="c"># password attack demo</span>
+python -m unittest discover -s tests  <span class="c"># 30 tests</span></code></pre>
+  <div class="panel">
+    <div class="table-wrap">
+      <table>
+        <thead><tr><th>Module</th><th>What it does</th></tr></thead>
+        <tbody>
+          <tr><td><code>infrastructure.py</code></td><td>Zones and servers, and the ways a request can fail</td></tr>
+          <tr><td><code>health.py</code></td><td>Health checks and circuit breakers</td></tr>
+          <tr><td><code>load_balancer.py</code></td><td>Load balancing, retries, and DNS failover between balancers</td></tr>
+          <tr><td><code>autoscaler.py</code></td><td>Self-healing, scaling with traffic, keeping servers spread across zones</td></tr>
+          <tr><td><code>security.py</code></td><td>Admin passwords: policy, hashing, lockout, vault, audit log</td></tr>
+          <tr><td><code>chaos.py</code></td><td>Failure injection and the slow human fix</td></tr>
+          <tr><td><code>simulation.py</code></td><td>The six setups, the stress test, and the measurements</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+  <div class="cols">
+    <div class="note">
+      <h3>Change the experiment</h3>
+      <ul>
+        <li>Edit <code>SCENARIOS</code> in <code>simulation.py</code> to try other layouts, such as 4 zones or 3 retries.</li>
+        <li>Raise <code>crash_rate</code> or <code>gray_rate</code> in <code>chaos.py</code> to make the day worse.</li>
+        <li>Change <code>ttl</code> on <code>DnsFrontend</code> to see how DNS caching delays failover.</li>
+      </ul>
+    </div>
+    <div class="note">
+      <h3>What the model leaves out</h3>
+      <ul>
+        <li>The failure rates are made up and compressed: real servers fail far less often than every few minutes.</li>
+        <li>Databases and other shared state become the next single point of failure once servers are redundant.</li>
+        <li>A bad deploy can break every server at once. Canary releases are the usual defense.</li>
+        <li>All three zones sit in one region. Surviving a regional outage needs a second region.</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+</div>
+<div id="tip" hidden></div>
+
+<script src="simulator.js"></script>
+</body>
+</html>
