@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self'; base-uri 'none'; form-action 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="description" content="How a Python simulator uses multiple servers, zones, load balancers, retries, circuit breakers and autoscaling to cut outages.">
 <title>Outage Resilience Simulator</title>
@@ -554,6 +554,6 @@ python -m unittest discover -s tests  <span class="c"># 30 tests</span></code></
 </div>
 <div id="tip" hidden></div>
 
-<script src="simulator.js"></script>
+<script type="module" src="boot.js" data-py="data.json simulator.py" data-main="simulator"></script>
 </body>
 </html>

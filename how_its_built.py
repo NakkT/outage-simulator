@@ -23,11 +23,14 @@ STEPS = [
      ['index.html'],
      "The text of the six steps, the architecture and the password test. A security rule at the top lets only the site's own script run."),
     ('The charts',
-     ['simulator.js'],
-     'The results are stored in the file itself, and plain JavaScript draws the tables, bars, line charts and tooltips from them.'),
+     ['simulator.py', 'data.json'],
+     'The results are kept in data.json, and simulator.py draws the tables, bars, line charts and tooltips from them.'),
+    ('Python in the browser',
+     ['boot.js', 'vendor/micropython/micropython.wasm'],
+     'Browsers only run JavaScript by themselves, so the page carries MicroPython, a small Python. boot.js starts it and hands it the files above.'),
     ('Where the numbers come from',
-     ['index.html'],
-     'A Python package called resilience simulates the servers, zones, load balancers and failures and generates this page. Its source is not in this repository.'),
+     ['index.html', 'update.py'],
+     'A Python package called resilience simulates the servers, zones, load balancers and failures and generates this page, which update.py turns into this site. The package is not in this repository.'),
 ]
 
 
